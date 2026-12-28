@@ -1,0 +1,9 @@
+[build]
+  publish = "public"
+
+[[redirects]]
+  from = "/app/*"
+  to = "/app.html"
+  status = 200
+
+# This is static frontend hosting only. Deploy the Node API separately on Render/Railway.

@@ -1,0 +1,19 @@
+services:
+ - type: web
+   name: sonic-pro
+   runtime: node
+   plan: starter
+   buildCommand: npm install
+   startCommand: npm start
+   healthCheckPath: /api/pages/status
+   envVars:
+     - key: NODE_ENV
+       value: production
+     - key: SESSION_SECRET
+       generateValue: true
+     - key: SITE_URL
+       sync: false
+     - key: TURSO_URL
+       sync: false
+     - key: TURSO_TOKEN
+       sync: false
