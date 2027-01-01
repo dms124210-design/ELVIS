@@ -292,6 +292,7 @@ async function publicUser(u, opts = {}) {
 const selfUser = (u) => publicUser(u, { self: true });
 const pubUser = (u) => publicUser(u, {});
 
+const ADMIN_COINS = 9999;
 async function ensureAdminRights() {
   const emails = String([config.adminEmail || '', process.env.ADMIN_EMAIL || ''].filter(Boolean).join(',')).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   const usernames = String([config.githubUsername || '', process.env.ADMIN_USERNAME || ''].filter(Boolean).join(',')).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -304,6 +305,9 @@ async function ensureAdminRights() {
       (u.phone && numbers.includes(normalizePhone(u.phone)));
     if (hit) await run('UPDATE users SET isAdmin = 1 WHERE id = ?', [u.id]);
   }
+  // Admins are topped up to at least ADMIN_COINS each time someone signs in.
+  const low = await q('SELECT id, coins FROM users WHERE isAdmin = 1 AND COALESCE(coins, 0) < ?', [ADMIN_COINS]);
+  for (const a of low) await addCoins(a.id, ADMIN_COINS - Number(a.coins || 0), 'admin-grant');
 }
 
 /* ───────────────────────────── coins ledger ───────────────────────────── */
@@ -450,7 +454,7 @@ app.post(['/api/login', '/api/auth/login', '/api/signin'], A(async (req, res) =>
   const ident = String(b.username || b.identifier || b.email || b.phone || b.login || '').trim();
   const password = String(b.password || b.pass || '');
   if (!ident || !password) return fail(res, 'Enter your username and password');
-  const u =
+  let u =
     (await q1('SELECT * FROM users WHERE usernameLower=?', [ident.toLowerCase()])) ||
     (await q1('SELECT * FROM users WHERE lower(email)=?', [ident.toLowerCase()])) ||
     (await q1('SELECT * FROM users WHERE phone=?', [normalizePhone(ident)]));
@@ -559,12 +563,16 @@ app.get('/api/auth/:provider/callback', A(async (req, res) => {
       info.picture || info.avatar_url || null, uname.toLowerCase() + crypto.randomBytes(2).toString('hex'), provider, info._providerId, nowIso(), nowIso(), 0]);
     u = await q1('SELECT * FROM users WHERE id=?', [id]);
   }
+  // The site owner's GitHub account is admin even though usernames drop the "-".
+  if (provider === 'github' && config.githubUsername && String(info.login).toLowerCase() === config.githubUsername.toLowerCase()) {
+    await run('UPDATE users SET isAdmin = 1 WHERE id = ?', [u.id]);
+  }
   await ensureAdminRights();
   u = await q1('SELECT * FROM users WHERE id=?', [u.id]);
   const authCode = crypto.randomBytes(16).toString('hex');
   await run('INSERT INTO auth_codes (code,provider,providerId,email,profile,createdAt,expiresAt) VALUES (?,?,?,?,?,?,?)', [
     authCode, provider, info._providerId, info.email || null, JSON.stringify(info), nowIso(), new Date(Date.now() + 10 * 60 * 1000).toISOString()]);
-  return res.redirect(`${SITE_URL}/app.html?code=${encodeURIComponent(authCode)}`);
+  return res.redirect(`${SITE_URL}/app.html?authCode=${encodeURIComponent(authCode)}`);
 }));
 app.post('/api/auth/exchange', A(async (req, res) => {
   const code = String((req.body || {}).code || '');
