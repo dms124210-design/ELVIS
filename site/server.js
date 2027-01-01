@@ -9,6 +9,7 @@ const express = require('express');
 const multer = require('multer');
 const { createClient } = require('@libsql/client');
 const HerokuAPI = require('../lib/herokuapi');
+const adminFleet = require('./admin-fleet');
 
 const ROOT = path.join(__dirname, '..');
 const PUBLIC_ROOT = path.join(ROOT, 'public');
@@ -247,6 +248,8 @@ async function publicUser(u, opts = {}) {
   const followers = await count('SELECT COUNT(*) AS c FROM followers WHERE followingId=?', [u.id]);
   const following = await count('SELECT COUNT(*) AS c FROM followers WHERE followerId=?', [u.id]);
   const referrals = await count('SELECT COUNT(*) AS c FROM users WHERE referredBy=?', [u.referralCode]);
+  const likes = await count("SELECT COUNT(*) AS c FROM likes WHERE targetType='user' AND targetId IN (?,?)", [u.id, u.username]);
+  const botCount = await count('SELECT COUNT(*) AS c FROM bots WHERE userId=?', [u.id]);
   const out = {
     id: u.id,
     username: u.username,
@@ -274,6 +277,15 @@ async function publicUser(u, opts = {}) {
     decor: dec ? dec.id : null,
     followers,
     following,
+    followersCount: followers,
+    followingCount: following,
+    likesCount: likes,
+    botCount,
+    usedSpaces: botCount,
+    verified: !!u.isAdmin, // admins carry the blue tick
+    isPremium: isPremium(u),
+    hasCover: !!u.cover,
+    referralId: u.referralCode || u.username,
     createdAt: u.createdAt,
     needsUsername: !!u.needsUsername,
     onboarded: u.onboarded !== 0,
@@ -698,6 +710,7 @@ app.post('/api/profile/update', A(async (req, res) => {
 }));
 app.post('/api/profile/photo', upload.single('photo'), A(async (req, res) => {
   if (!req.user) return fail(res, 'Not signed in', 401);
+  if (req.file && !/^image\/(png|jpe?g|webp|gif)$/.test(req.file.mimetype)) return fail(res, 'Choose a PNG, JPG, WEBP or GIF picture');
   const photo = pickImage(req, 'photo', 'avatars') || req.body.photo;
   if (!photo) return fail(res, 'Choose an image first');
   await run('UPDATE users SET photo=? WHERE id=?', [String(photo).slice(0, 300), req.user.id]);
@@ -806,7 +819,18 @@ app.get('/api/users/:username', A(async (req, res) => {
     await run('INSERT INTO viewers (userId,viewerId,createdAt) VALUES (?,?,?) ON CONFLICT(userId,viewerId) DO UPDATE SET createdAt=excluded.createdAt', [u.id, viewer.id, nowIso()]);
   }
   const following = viewer ? !!(await q1('SELECT 1 AS x FROM followers WHERE followerId=? AND followingId=?', [viewer.id, u.id])) : false;
-  return ok(res, { user: await pubUser(u), following, restricted: false });
+  return ok(res, { user: { ...(await pubUser(u)), isFollowing: following, isSelf: !!viewer && viewer.id === u.id }, following, restricted: false });
+}));
+app.get('/api/users/:username/cover', A(async (req, res) => {
+  const u = await q1('SELECT cover FROM users WHERE usernameLower=?', [String(req.params.username).toLowerCase()]);
+  if (!u || !u.cover) return fail(res, 'No cover picture', 404);
+  res.set('Cache-Control', 'no-cache');
+  return res.redirect(u.cover);
+}));
+app.get('/api/avatar/:id', A(async (req, res) => {
+  const u = await q1('SELECT photo FROM users WHERE id=?', [req.params.id]);
+  res.set('Cache-Control', 'no-cache');
+  return res.redirect((u && u.photo) || '/img/default_avatar.jpg');
 }));
 app.get('/api/users/:username/:kind', A(async (req, res) => {
   const u = await q1('SELECT * FROM users WHERE usernameLower=?', [String(req.params.username).toLowerCase()]);
@@ -1004,6 +1028,7 @@ app.post('/api/premium/activate', A(async (req, res) => {
    ══════════════════════════════════════════════════════════════════════════ */
 
 const heroku = new HerokuAPI(process.env.HEROKU_API_KEY || '', { region: process.env.HEROKU_REGION || 'eu' });
+const fleet = adminFleet(app, { q, q1, run, count, ok, fail, A, requireAdmin, nowIso, uid, isPremium, getSiteSettings, heroku, normalizePhone, startedAt: Date.now() });
 const botSockets = new Map(); // botId -> Baileys socket
 const pairTokens = new Map(); // token -> expiresAt
 const adTokens = new Map(); // (legacy) in-memory ad tokens for this process
@@ -1066,6 +1091,14 @@ async function startPairing(bot, mode = 'code') {
   });
   botSockets.set(bot.id, sock);
   sock.ev.on('creds.update', saveCreds);
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('WhatsApp did not answer. Try again in a moment.')), 30000);
+    sock.ev.on('connection.update', (u) => {
+      if (u.qr || u.connection === 'open') { clearTimeout(timer); resolve(); }
+      if (u.connection === 'close') { clearTimeout(timer); reject(new Error('Could not connect to WhatsApp. Try again in a moment.')); }
+    });
+  });
+  ready.catch(() => {}); // only awaited when a code is requested
   sock.ev.on('connection.update', async (u) => {
     try {
       if (u.qr) await setBot(bot.id, { qr: u.qr, status: 'pairing' });
@@ -1076,6 +1109,11 @@ async function startPairing(bot, mode = 'code') {
       }
       if (u.connection === 'close') {
         const code = u.lastDisconnect && u.lastDisconnect.error && u.lastDisconnect.error.output && u.lastDisconnect.error.output.statusCode;
+        if (code === 515) { // "restart required": WhatsApp sends this right after the code is accepted
+          const again = await getBotById(bot.id);
+          if (again) await startPairing({ ...again, pairingCode: 'linked' }, 'code');
+          return;
+        }
         const loggedOut = lib.DisconnectReason && code === lib.DisconnectReason.loggedOut;
         await setBot(bot.id, { status: 'offline', lastSeen: nowIso(), error: loggedOut ? 'Logged out from WhatsApp' : (code ? 'Disconnected (' + code + ')' : 'Disconnected') });
         if (loggedOut) botSockets.delete(bot.id);
@@ -1090,6 +1128,7 @@ async function startPairing(bot, mode = 'code') {
   }
   let code = bot.pairingCode;
   if (!code) {
+    await ready;
     code = await sock.requestPairingCode(number);
     await setBot(bot.id, { pairingCode: code, status: 'pairing', mode: 'code' });
   }
@@ -1134,6 +1173,11 @@ app.post('/request-pairing', A(async (req, res) => {
   const limit = isPremium(user) ? 200 : Math.max(1, Number(s.freeLimits.maxBots || 1)) + Number(user.botSpaces || 0);
   const existingSame = await q1('SELECT * FROM bots WHERE userId=? AND number=?', [user.id, number]);
   if (!existingSame && mine.length >= limit) return fail(res, `You have reached your bot limit (${limit}). Buy a bot space or upgrade to Premium.`, 402, { limit });
+
+  if (!existingSame) {
+    const blocked = await fleet.pairingBlock(user);
+    if (blocked) return fail(res, blocked, 409);
+  }
 
   const mode = b.mode === 'qr' ? 'qr' : 'code';
   const appName = (process.env.BOT_APP_PREFIX || 'eh-bot') + '-' + number.slice(-4) + '-' + crypto.randomBytes(2).toString('hex');
@@ -1837,19 +1881,6 @@ app.post('/api/report', A(async (req, res) => {
    ══════════════════════════════════════════════════════════════════════════ */
 
 /* ───────────────────────────── admin ───────────────────────────── */
-app.get('/api/admin/dashboard', requireAdmin, A(async (req, res) => {
-  return ok(res, {
-    users: await count('SELECT COUNT(*) AS c FROM users'),
-    bots: await count('SELECT COUNT(*) AS c FROM bots'),
-    online: await count("SELECT COUNT(*) AS c FROM bots WHERE status IN ('connected','online')"),
-    premium: await count("SELECT COUNT(*) AS c FROM users WHERE premiumUntil > ?", [nowIso()]),
-    banned: await count('SELECT COUNT(*) AS c FROM users WHERE banned=1'),
-    coins: Number((await q1('SELECT COALESCE(SUM(coins),0) AS s FROM users')).s || 0),
-    giftsSent: await count('SELECT COUNT(*) AS c FROM gift_events'),
-    reports: await count('SELECT COUNT(*) AS c FROM reports WHERE read=0'),
-    maintenance: (await getSiteSettings()).maintenance,
-  });
-}));
 app.get('/api/admin/users', requireAdmin, A(async (req, res) => {
   const term = `%${String(req.query.search || '').toLowerCase()}%`;
   const sort = String(req.query.sort || 'createdAt');
@@ -2058,31 +2089,30 @@ app.post('/api/admin/settings', requireAdmin, A(async (req, res) => {
   return ok(res, { settings: await getSiteSettings() });
 }));
 app.post('/api/admin/broadcast/preview', requireAdmin, A(async (req, res) => ok(res, { preview: true })));
-app.get('/api/admin/heroku', requireAdmin, A(async (req, res) => {
-  try {
-    if (!process.env.HEROKU_API_KEY) return fail(res, 'HEROKU_API_KEY is not set in .env', 400);
-    const account = await heroku.getAccount();
-    const apps = await heroku.listApps();
-    return ok(res, { account: { email: account.email, name: account.name }, accounts: [{ email: account.email }], apps: (apps || []).map((a) => ({ name: a.name, web_url: a.web_url, created_at: a.created_at })) });
-  } catch (e) { return fail(res, e.message, 502); }
-}));
-app.get('/api/admin/heroku-soon', A(async (req, res) => ok(res, { soon: 0 })));
 app.post('/api/admin/pair', requireAdmin, A(async (req, res) => {
   const b = req.body || {};
   const number = normalizePhone(b.phoneNumber || b.number);
   if (!/^\d{7,15}$/.test(number)) return fail(res, 'Enter the number with country code');
-  const lib = await loadBaileys();
-  if (!lib) return fail(res, 'Install the pairing engine: npm install @whiskeysockets/baileys', 503);
-  const id = uid('adm');
+  const mine = () => q1('SELECT * FROM bots WHERE userId=? AND number=?', [req.user.id, number]);
+  const old = await mine();
+  if (old) {
+    await closeBot(old.id);
+    fs.rmSync(path.join(ROOT, 'bot-sessions', old.id), { recursive: true, force: true });
+    await setBot(old.id, { status: 'pairing', pairingCode: null, error: null });
+  } else {
+    const appName = (process.env.BOT_APP_PREFIX || 'eh-bot') + '-' + number.slice(-4) + '-' + crypto.randomBytes(2).toString('hex');
+    await run('INSERT INTO bots (id,userId,number,appName,status,qrToken,settings,createdAt,updatedAt,mode) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      [uid('bot'), req.user.id, number, appName, 'pairing', uid('qr'), '{}', nowIso(), nowIso(), 'code']);
+  }
+  const bot = await mine();
   try {
-    const dir = path.join(ROOT, 'bot-sessions', id);
-    fs.mkdirSync(dir, { recursive: true });
-    const { state, saveCreds } = await lib.useMultiFileAuthState(dir);
-    const sock = lib.makeWASocket({ auth: state, printQRInTerminal: false, logger: silentLogger, browser: ['Ubuntu', 'Chrome', '120.0'] });
-    sock.ev.on('creds.update', saveCreds);
-    const code = await sock.requestPairingCode(number);
-    return ok(res, { pairingCode: code, pairingCode_: code, number, appName: b.appName || 'admin' });
-  } catch (e) { return fail(res, e.message, 502); }
+    const result = await startPairing(bot, 'code');
+    console.log('[pairing] admin started pairing for a number ending ' + number.slice(-4));
+    return ok(res, { pairingCode: result.pairingCode, pairingCode_: result.pairingCode, number, appName: b.appName });
+  } catch (e) {
+    await setBot(bot.id, { status: 'offline', error: e.message });
+    return fail(res, e.message, 502);
+  }
 }));
 
 /* admin: redeem codes, notifications broadcast, delete user */
@@ -2193,13 +2223,9 @@ app.get('/api/celebration/active', A(async (req, res) => ok(res, { celebration: 
 app.post('/api/autoreact/save', A(async (req, res) => ok(res, { saved: true })));
 app.post('/api/autoreact/delete', A(async (req, res) => ok(res, { deleted: true })));
 app.post('/api/autoreact/toggle', A(async (req, res) => ok(res, { toggled: true })));
-app.post('/api/admin/heroku/:n/redate', requireAdmin, A(async (req, res) => ok(res, {})));
-app.post('/api/admin/heroku-accounts/:n/expiry', requireAdmin, A(async (req, res) => ok(res, {})));
 app.get('/api/admin/heroku-accounts/:n', requireAdmin, A(async (req, res) => fail(res, 'Heroku accounts are not managed on this server', 404)));
 app.get('/api/admin/ai-test', requireAdmin, A(async (req, res) => ok(res, { results: [] })));
 app.post('/api/admin/ai-test/support', requireAdmin, A(async (req, res) => ok(res, { ok: true })));
-app.get('/api/admin/memory', requireAdmin, A(async (req, res) => ok(res, { quotaMb: Math.round(process.memoryUsage().rss / 1048576), rssMb: Math.round(process.memoryUsage().rss / 1048576) })));
-app.get('/api/admin/monitoring', requireAdmin, A(async (req, res) => ok(res, { healthyServers: await count("SELECT COUNT(*) AS c FROM bots WHERE status IN ('connected','online')"), perServer: [] })));
 app.post('/api/admin/monitoring/purge-dead', requireAdmin, A(async (req, res) => ok(res, { purged: 0 })));
 app.get('/api/admin/community/deleted', requireAdmin, A(async (req, res) => ok(res, { deleted: await q('SELECT * FROM community_messages WHERE deleted=1 ORDER BY createdAt DESC LIMIT 100') })));
 app.post('/api/admin/community/message/:id', requireAdmin, A(async (req, res) => { await run('UPDATE community_messages SET deleted=0 WHERE id=?', [req.params.id]); return ok(res, { restored: true }); }));
