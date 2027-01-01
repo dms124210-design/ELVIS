@@ -1,5 +1,6 @@
 
 require('dotenv').config();
+const config = require('../config');
 
 const path = require('path');
 const fs = require('fs');
@@ -13,6 +14,10 @@ const ROOT = path.join(__dirname, '..');
 const PUBLIC_ROOT = path.join(ROOT, 'public');
 const PORT = Number(process.env.PORT || 3000);
 const SITE_URL = (process.env.SITE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || (config.oauth && config.oauth.google && config.oauth.google.clientId) || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || (config.oauth && config.oauth.google && config.oauth.google.clientSecret) || '';
+const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || (config.oauth && config.oauth.github && config.oauth.github.clientId) || '';
+const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || (config.oauth && config.oauth.github && config.oauth.github.clientSecret) || '';
 const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_DAYS || 30) * 24 * 60 * 60 * 1000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -287,9 +292,9 @@ const selfUser = (u) => publicUser(u, { self: true });
 const pubUser = (u) => publicUser(u, {});
 
 async function ensureAdminRights() {
-  const emails = String(process.env.ADMIN_EMAIL || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-  const usernames = String(process.env.ADMIN_USERNAME || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-  const numbers = String(process.env.ADMIN_NUMBER || '').split(',').map(normalizePhone).filter(Boolean);
+  const emails = String([config.adminEmail || '', process.env.ADMIN_EMAIL || ''].filter(Boolean).join(',')).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const usernames = String([config.githubUsername || '', process.env.ADMIN_USERNAME || ''].filter(Boolean).join(',')).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const numbers = String([config.adminNumber || '', process.env.ADMIN_NUMBER || ''].filter(Boolean).join(',')).split(',').map(normalizePhone).filter(Boolean);
   const users = await q('SELECT id, email, usernameLower, phone FROM users WHERE isAdmin = 0');
   for (const u of users) {
     const hit =
@@ -469,42 +474,91 @@ app.get('/api/me', A(async (req, res) => {
   return ok(res, { user: await selfUser(req.user) });
 }));
 
-/* OAuth start/exchange (Google). When not configured, a clear message is returned. */
+/* OAuth start/callback for Google and GitHub. Client secrets stay server-side in config.js. */
 app.get('/api/auth/:provider/start', A(async (req, res) => {
   const provider = String(req.params.provider || '').toLowerCase();
-  const clientId = process.env.GOOGLE_CLIENT_ID || '';
-  if (provider !== 'google') return fail(res, `${provider} sign-in is not available on this server.`, 501);
-  if (!clientId) return fail(res, 'Google sign-in is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env.', 501);
-  const redirect = `${SITE_URL}/api/auth/google/callback?returnTo=${encodeURIComponent(req.query.returnTo || 'app')}`;
-  const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
-    client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: 'openid email profile', prompt: 'select_account',
-  });
+  const returnTo = String(req.query.returnTo || 'app').slice(0, 80);
+  const state = crypto.randomBytes(24).toString('hex');
+  res.setHeader('Set-Cookie', `sonic_oauth_state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600${IS_PROD ? '; Secure' : ''}`);
+  const redirect = `${SITE_URL}/api/auth/${provider}/callback?returnTo=${encodeURIComponent(returnTo)}`;
+  let url;
+  if (provider === 'google') {
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return fail(res, 'Google sign-in is not configured. Add oauth.google.clientId and clientSecret in config.js.', 501);
+    url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+      client_id: GOOGLE_CLIENT_ID, redirect_uri: redirect, response_type: 'code',
+      scope: 'openid email profile', prompt: 'select_account', state
+    });
+  } else if (provider === 'github') {
+    if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) return fail(res, 'GitHub sign-in is not configured. Add oauth.github.clientId and clientSecret in config.js.', 501);
+    url = 'https://github.com/login/oauth/authorize?' + new URLSearchParams({
+      client_id: GITHUB_CLIENT_ID, redirect_uri: redirect, scope: 'read:user user:email', state
+    });
+  } else return fail(res, 'Unsupported sign-in provider.', 400);
   return res.redirect(url);
 }));
-app.get('/api/auth/google/callback', A(async (req, res) => {
-  const { code, returnTo } = req.query;
-  if (!code) return fail(res, 'Google did not return a code');
-  const redirect = `${SITE_URL}/api/auth/google/callback?returnTo=${encodeURIComponent(returnTo || 'app')}`;
-  const tok = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code: String(code), client_id: process.env.GOOGLE_CLIENT_ID || '', client_secret: process.env.GOOGLE_CLIENT_SECRET || '', redirect_uri: redirect, grant_type: 'authorization_code' }),
-  }).then((r) => r.json());
-  if (!tok.access_token) return fail(res, 'Google sign-in failed: ' + (tok.error_description || tok.error || 'no token'));
-  const info = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${tok.access_token}` } }).then((r) => r.json());
-  let u = await q1('SELECT * FROM users WHERE provider=? AND providerId=?', ['google', String(info.sub)]);
+
+app.get('/api/auth/:provider/callback', A(async (req, res) => {
+  const provider = String(req.params.provider || '').toLowerCase();
+  const { code, returnTo, state } = req.query;
+  const cookieHeader = String(req.headers.cookie || '');
+  const stateCookie = cookieHeader.split(';').map((v) => v.trim()).find((v) => v.startsWith('sonic_oauth_state='));
+  const expectedState = stateCookie ? decodeURIComponent(stateCookie.slice('sonic_oauth_state='.length)) : '';
+  res.setHeader('Set-Cookie', `sonic_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${IS_PROD ? '; Secure' : ''}`);
+  if (!code) return fail(res, `${provider} did not return an authorization code.`);
+  if (!state || !expectedState || String(state) !== String(expectedState)) return fail(res, 'Sign-in verification failed. Please try again.');
+  const redirect = `${SITE_URL}/api/auth/${provider}/callback?returnTo=${encodeURIComponent(returnTo || 'app')}`;
+  let info;
+  if (provider === 'google') {
+    const tok = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ code: String(code), client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET, redirect_uri: redirect, grant_type: 'authorization_code' }),
+    }).then((r) => r.json());
+    if (!tok.access_token) return fail(res, 'Google sign-in failed: ' + (tok.error_description || tok.error || 'no token'));
+    info = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: `Bearer ${tok.access_token}` } }).then((r) => r.json());
+    if (!info.sub) return fail(res, 'Google did not return a valid profile.');
+    info._providerId = String(info.sub);
+    info._username = (String(info.email || '').split('@')[0] || 'googleuser').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 18) || 'googleuser';
+  } else if (provider === 'github') {
+    const tok = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: GITHUB_CLIENT_ID, client_secret: GITHUB_CLIENT_SECRET, code: String(code), redirect_uri: redirect, state: String(state) }),
+    }).then((r) => r.json());
+    if (!tok.access_token) return fail(res, 'GitHub sign-in failed: ' + (tok.error_description || tok.error || 'no token'));
+    const headers = { Authorization: `Bearer ${tok.access_token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'SONIC-PRO' };
+    info = await fetch('https://api.github.com/user', { headers }).then((r) => r.json());
+    if (!info.id || !info.login) return fail(res, 'GitHub did not return a valid profile.');
+    const emails = await fetch('https://api.github.com/user/emails', { headers }).then((r) => r.json()).catch(() => []);
+    const primary = Array.isArray(emails) ? emails.find((e) => e.primary && e.verified) : null;
+    info.email = primary ? primary.email : (info.email || null);
+    info._providerId = String(info.id);
+    info._username = String(info.login).replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 24) || 'githubuser';
+    info.given_name = String(info.name || info.login || '').slice(0, 40);
+    info.family_name = '';
+    info.picture = info.avatar_url || '';
+  } else return fail(res, 'Unsupported sign-in provider.', 400);
+
+  let u = await q1('SELECT * FROM users WHERE provider=? AND providerId=?', [provider, info._providerId]);
+  if (!u && info.email) {
+    const sameEmail = await q1('SELECT * FROM users WHERE lower(email)=lower(?)', [info.email]);
+    if (sameEmail && (!sameEmail.providerId || sameEmail.provider === 'local')) {
+      await run('UPDATE users SET provider=?, providerId=?, email=COALESCE(email,?) WHERE id=?', [provider, info._providerId, info.email, sameEmail.id]);
+      u = await q1('SELECT * FROM users WHERE id=?', [sameEmail.id]);
+    }
+  }
   if (!u) {
-    const uname = (String(info.email || '').split('@')[0] || 'user').replace(/[^a-zA-Z0-9_.]/g, '').slice(0, 18) || 'user';
-    const taken = await q1('SELECT id FROM users WHERE usernameLower=?', [uname.toLowerCase()]);
-    const finalName = taken ? `${uname}${Math.floor(Math.random() * 900 + 100)}` : uname;
+    let uname = info._username;
+    let taken = await q1('SELECT id FROM users WHERE usernameLower=?', [uname.toLowerCase()]);
+    if (taken) uname = (uname.slice(0, 18) + Math.floor(Math.random() * 900 + 100)).slice(0, 24);
     const id = uid('u');
     await run(`INSERT INTO users (id,username,usernameLower,email,firstName,lastName,photo,referralCode,provider,providerId,createdAt,lastSeen,needsUsername)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, [id, finalName, finalName.toLowerCase(), info.email || null, info.given_name || '', info.family_name || '',
-      info.picture || null, finalName.toLowerCase() + crypto.randomBytes(2).toString('hex'), 'google', String(info.sub), nowIso(), nowIso(), taken ? 1 : 0]);
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, [id, uname, uname.toLowerCase(), info.email || null, info.given_name || info.name || '', info.family_name || '',
+      info.picture || info.avatar_url || null, uname.toLowerCase() + crypto.randomBytes(2).toString('hex'), provider, info._providerId, nowIso(), nowIso(), 0]);
     u = await q1('SELECT * FROM users WHERE id=?', [id]);
   }
+  await ensureAdminRights();
   const authCode = crypto.randomBytes(16).toString('hex');
   await run('INSERT INTO auth_codes (code,provider,providerId,email,profile,createdAt,expiresAt) VALUES (?,?,?,?,?,?,?)', [
-    authCode, 'google', String(info.sub), info.email || null, JSON.stringify(info), nowIso(), new Date(Date.now() + 10 * 60 * 1000).toISOString()]);
+    authCode, provider, info._providerId, info.email || null, JSON.stringify(info), nowIso(), new Date(Date.now() + 10 * 60 * 1000).toISOString()]);
   return res.redirect(`${SITE_URL}/app.html?code=${authCode}`);
 }));
 app.post('/api/auth/exchange', A(async (req, res) => {
@@ -2168,6 +2222,37 @@ app.get('*', (req, res, next) => {
   if (/\.(js|css|png|jpg|jpeg|webp|svg|gif|ico|mp4|webm|mp3|m4a|wav|json|woff2?|ttf)$/i.test(req.path)) return next();
   return res.sendFile(path.join(PUBLIC_ROOT, 'index.html'));
 });
+/* SONIC PRO AI support endpoint. This built-in help route works without an external AI key. */
+app.post('/api/support/chat', A(async (req, res) => {
+  const b = req.body || {};
+  const message = String(b.message || '').trim();
+  if (!message) return fail(res, 'Please type a message.');
+  if (message.length > 4000) return fail(res, 'Message is too long (maximum 4,000 characters).');
+  const lower = message.toLowerCase();
+  let reply;
+  if (/(command|commands|menu|features).*(bot)|(bot).*(command|commands|menu|features)/i.test(message) || /what commands/.test(lower)) {
+    const cats = [
+      ['General', '.menu, .ping, .help, .owner, .status, .runtime, .uptime'],
+      ['Downloads', '.ytmp4, .ytmp3, .tiktok, .ig, .fb, .play, .song, .instagram'],
+      ['AI', '.ai, .gpt, .imagine, .remini, .transcribe, .tts'],
+      ['Group', '.kick, .add, .promote, .demote, .mute, .unmute, .tagall, .antilink, .welcome'],
+      ['Owner', '.restart, .shutdown, .broadcast, .setprefix, .autoreact, .anticall'],
+      ['Sticker', '.sticker, .toimage, .photo, .attp, .ttp']
+    ];
+    reply = 'Here are the commands currently listed by SONIC PRO:\\n\\n' + cats.map(([name, cmds]) => '*' + name + '*\\n' + cmds).join('\\n\\n') + '\\n\\nUse .menu in WhatsApp to view the bot menu. Your bot deployment may expose additional commands depending on its installed plugins and permissions.';
+  } else if (/(pair|deploy|connect|whatsapp)/i.test(lower)) {
+    reply = 'To connect a WhatsApp bot, open Deploy, choose Pairing Code or QR, enter your WhatsApp number with country code, and follow the instructions shown. Keep the bot service running after pairing. If you see an error, send me the exact message and the page where it appears.';
+  } else if (/(login|google|github|account|sign.?in)/i.test(lower)) {
+    reply = 'You can sign in with Google or GitHub from the Continue with buttons. These providers must first be configured in the private server config.js with their OAuth Client ID and Client Secret, and their callback URL must be registered with the provider.';
+  } else if (/(coin|premium|payment|pay)/i.test(lower)) {
+    reply = 'You can check your coin balance and Premium options from your account menu. Payment availability depends on the payment providers enabled by the site administrator.';
+  } else {
+    reply = 'I can help with SONIC PRO site features, account sign-in, bot deployment and pairing, and the listed WhatsApp bot commands. Tell me which screen or feature you need help with, and include any error message you see.';
+  }
+  return ok(res, { sid: String(b.sid || uid('support')), pending: false, reply, escalated: false });
+}));
+app.post('/api/support/result', A(async (req, res) => fail(res, 'This support reply has already completed. Please send a new message.', 400)));
+
 app.use((req, res) => fail(res, 'Not found', 404));
 
 /* error handler */
