@@ -416,6 +416,24 @@ app.use(async (req, _res, next) => {
   next();
 });
 
+/* Admin on/off switches (maintenance, pages, payments). Admins are never blocked. */
+const PAGE_APIS = [
+  ['channelReact', /^\/api\/channel-react(\/|$)/], ['channelVote', /^\/api\/channel-(vote|poll)(\/|$)/],
+  ['manageBot', /^\/api\/managebot(\/|$)/], ['referEarn', /^\/api\/tasks(\/|$)/], ['channelFollowers', /^\/api\/followers(\/|$)/],
+];
+app.use(A(async (req, res, next) => {
+  const path_ = req.path.toLowerCase();
+  if (!/^\/(api\/|request-pairing)/.test(path_) || (req.user && req.user.isAdmin)) return next();
+  // sign-in and status stay open, so an admin can always get back in and switch things on
+  if (/^\/api\/(auth|me|logout|login|settings|pages\/status|support)(\/|$)/.test(path_)) return next();
+  const s = await getSiteSettings();
+  if (s.maintenance) return fail(res, 'The site is under maintenance. Please check back soon.', 503);
+  const page = PAGE_APIS.find(([key, re]) => s.pages[key] === false && re.test(path_));
+  if (page) return fail(res, 'This page is under maintenance. Please check back soon.', 503);
+  if (s.payments.off && /\/initiate\/?$/.test(path_)) return fail(res, 'Payments are switched off for a moment.', 503, { paymentsOff: true });
+  return next();
+}));
+
 /* ───────────────────────────── account / auth routes ───────────────────────────── */
 app.post(['/api/register', '/api/signup', '/api/auth/register', '/api/auth/signup'], A(async (req, res) => {
   const b = req.body || {};
@@ -481,12 +499,20 @@ app.get('/api/me', A(async (req, res) => {
   return ok(res, { user: await selfUser(req.user) });
 }));
 
+const OAUTH_RETURN = { site: '/', app: '/app.html', 'channel-react': '/channel-react', 'poll-voting': '/poll-voting', 'text-to-video': '/text-to-video' };
+const readCookie = (req, name) => {
+  const hit = String(req.headers.cookie || '').split(';').map((v) => v.trim()).find((v) => v.startsWith(name + '='));
+  return hit ? decodeURIComponent(hit.slice(name.length + 1)) : '';
+};
+
 /* OAuth start/callback for Google and GitHub. Client secrets stay server-side in config.js. */
 app.get('/api/auth/:provider/start', A(async (req, res) => {
   const provider = String(req.params.provider || '').toLowerCase();
-  const returnTo = String(req.query.returnTo || 'app').slice(0, 80);
+  // The website sends no returnTo; the installed app sends returnTo=app.
+  const returnTo = String(req.query.returnTo || 'site').slice(0, 80);
   const state = crypto.randomBytes(24).toString('hex');
-  res.setHeader('Set-Cookie', `sonic_oauth_state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600${IS_PROD ? '; Secure' : ''}`);
+  const cookieOpts = `HttpOnly; SameSite=Lax; Path=/; Max-Age=600${IS_PROD ? '; Secure' : ''}`;
+  res.setHeader('Set-Cookie', [`sonic_oauth_state=${state}; ${cookieOpts}`, `sonic_oauth_return=${encodeURIComponent(returnTo)}; ${cookieOpts}`]);
   // OAuth providers require a stable registered callback URL; do not append app query parameters.
   const redirect = `${SITE_URL}/api/auth/${provider}/callback`;
   let url;
@@ -507,7 +533,7 @@ app.get('/api/auth/:provider/start', A(async (req, res) => {
 
 app.get('/api/auth/:provider/callback', A(async (req, res) => {
   const provider = String(req.params.provider || '').toLowerCase();
-  const { code, returnTo, state } = req.query;
+  const { code, state } = req.query;
   const cookieHeader = String(req.headers.cookie || '');
   const stateCookie = cookieHeader.split(';').map((v) => v.trim()).find((v) => v.startsWith('sonic_oauth_state='));
   const expectedState = stateCookie ? decodeURIComponent(stateCookie.slice('sonic_oauth_state='.length)) : '';
@@ -572,7 +598,8 @@ app.get('/api/auth/:provider/callback', A(async (req, res) => {
   const authCode = crypto.randomBytes(16).toString('hex');
   await run('INSERT INTO auth_codes (code,provider,providerId,email,profile,createdAt,expiresAt) VALUES (?,?,?,?,?,?,?)', [
     authCode, provider, info._providerId, info.email || null, JSON.stringify(info), nowIso(), new Date(Date.now() + 10 * 60 * 1000).toISOString()]);
-  return res.redirect(`${SITE_URL}/app.html?authCode=${encodeURIComponent(authCode)}`);
+  const back = OAUTH_RETURN[readCookie(req, 'sonic_oauth_return')] || '/';
+  return res.redirect(`${SITE_URL}${back}?authCode=${encodeURIComponent(authCode)}`);
 }));
 app.post('/api/auth/exchange', A(async (req, res) => {
   const code = String((req.body || {}).code || '');
@@ -599,7 +626,9 @@ app.post('/api/app/ping', A(async (req, res) => {
 app.get('/api/pages/status', A(async (req, res) => {
   const s = await getSiteSettings();
   return ok(res, {
-    pages: s.pages, ads: s.ads, app: { open: true, maintenance: s.maintenance }, season: s.season,
+    pages: s.pages, ads: s.ads, app: { open: true, maintenance: s.maintenance, ...(s.app || {}) }, season: s.season,
+    maintenanceMode: !!s.maintenance, paymentsOff: !!s.payments.off, flwAllMethods: !!s.payments.flwAllMethods,
+    defaultBotSpaces: s.freeLimits.maxBots,
     turnstileSiteKey: s.turnstileSiteKey || '', altcha: false,
   });
 }));
@@ -930,7 +959,7 @@ app.get('/api/premium/overview', A(async (req, res) => {
     premium: isPremium(u), premiumUntil: u ? u.premiumUntil || null : null, options: PREMIUM_MONTHS,
     refillPrice: Number(process.env.PREMIUM_REFILL_PRICE || 300),
     benefits: ['Unlimited bot deploys', 'Channel react + poll vote', 'Premium badge', 'Priority servers', '200 bots', 'No ads'],
-    paymentsOff: !(await getSiteSettings()).payments.live,
+    paymentsOff: await getSiteSettings().then((x) => !!x.payments.off || !x.payments.live),
   });
 }));
 app.get('/api/premium/pay-info', A(async (req, res) => {
@@ -1954,6 +1983,73 @@ app.get('/api/admin/ratings', requireAdmin, A(async (req, res) => {
   for (const r of rows) dist[r.stars] = (dist[r.stars] || 0) + 1;
   return ok(res, { ratings: rows, average: Math.round(avg * 10) / 10, aver: Math.round(avg * 10) / 10, distribution: dist });
 }));
+/* Switches used by Admin → Page Management */
+app.post('/api/admin/maintenance/toggle', requireAdmin, A(async (req, res) => {
+  const s = await saveSiteSettings({ maintenance: !(await getSiteSettings()).maintenance });
+  return ok(res, { maintenanceMode: s.maintenance });
+}));
+app.post('/api/admin/pages/toggle', requireAdmin, A(async (req, res) => {
+  const page = String((req.body || {}).page || '');
+  if (!['channelReact', 'channelVote', 'manageBot', 'referEarn', 'channelFollowers'].includes(page)) return fail(res, 'Unknown page');
+  const enabled = (await getSiteSettings()).pages[page] === false;
+  await saveSiteSettings({ pages: { [page]: enabled } });
+  return ok(res, { enabled });
+}));
+app.post('/api/admin/payments/toggle', requireAdmin, A(async (req, res) => {
+  const off = !(await getSiteSettings()).payments.off;
+  await saveSiteSettings({ payments: { off } });
+  return ok(res, { paymentsOff: off });
+}));
+app.post('/api/admin/payments/flw-methods/toggle', requireAdmin, A(async (req, res) => {
+  const flwAllMethods = !(await getSiteSettings()).payments.flwAllMethods;
+  await saveSiteSettings({ payments: { flwAllMethods } });
+  return ok(res, { flwAllMethods });
+}));
+app.post('/api/admin/ads/popunder/pages', requireAdmin, A(async (req, res) => {
+  const pages = (Array.isArray((req.body || {}).pages) ? req.body.pages : ['*']).map(String).slice(0, 40);
+  const s = await saveSiteSettings({ ads: { ...(await getSiteSettings()).ads, popunderPages: pages } });
+  return ok(res, { ads: s.ads });
+}));
+app.post('/api/admin/ads/:kind/toggle', requireAdmin, A(async (req, res) => {
+  const kind = req.params.kind;
+  if (!['banner', 'popunder', 'socialbar', 'adcoin'].includes(kind)) return fail(res, 'Unknown ad');
+  const ads = (await getSiteSettings()).ads;
+  const s = await saveSiteSettings({ ads: { ...ads, [kind]: !ads[kind] } });
+  return ok(res, { ads: s.ads });
+}));
+app.post('/api/admin/app-config', requireAdmin, A(async (req, res) => {
+  const cfg = { ...((await getSiteSettings()).app || {}) };
+  for (const k of ['disabled', 'useSite', 'apk']) if (typeof (req.body || {})[k] === 'boolean') cfg[k] = req.body[k];
+  await saveSiteSettings({ app: cfg });
+  return ok(res, { app: cfg });
+}));
+app.post('/api/admin/season', requireAdmin, A(async (req, res) => {
+  const season = String((req.body || {}).season || '').slice(0, 30);
+  await saveSiteSettings({ season });
+  return ok(res, { season });
+}));
+app.post('/api/admin/settings/default-bot-spaces', requireAdmin, A(async (req, res) => {
+  const value = Math.floor(Number((req.body || {}).value));
+  if (!(value >= 1 && value <= 50)) return fail(res, 'Enter a number between 1 and 50');
+  await saveSiteSettings({ freeLimits: { ...(await getSiteSettings()).freeLimits, maxBots: value } });
+  // the default applies to every free account at once, so there is nothing to raise one by one
+  return ok(res, { value, appliedToExisting: 0 });
+}));
+app.post('/api/admin/announcements/:id/toggle', requireAdmin, A(async (req, res) => {
+  await run('UPDATE announcements SET active = 1 - COALESCE(active, 0) WHERE id=?', [req.params.id]);
+  const a = await q1('SELECT active FROM announcements WHERE id=?', [req.params.id]);
+  return a ? ok(res, { active: !!a.active }) : fail(res, 'Announcement not found', 404);
+}));
+app.delete('/api/admin/announcements/:id', requireAdmin, A(async (req, res) => {
+  await run('DELETE FROM announcements WHERE id=?', [req.params.id]);
+  return ok(res, { deleted: true });
+}));
+app.delete('/api/admin/notifications/:id', requireAdmin, A(async (req, res) => {
+  if (req.params.id === 'clearall') await run('DELETE FROM notifications');
+  else await run('DELETE FROM notifications WHERE id=?', [req.params.id]);
+  return ok(res, { deleted: true });
+}));
+
 app.get('/api/admin/settings', requireAdmin, A(async (req, res) => ok(res, { settings: await getSiteSettings() })));
 app.post('/api/admin/settings', requireAdmin, A(async (req, res) => {
   const b = req.body || {};
@@ -2215,6 +2311,38 @@ app.get('/api/channel-info', async (req, res) => {
   }
 });
 
+/* SONIC PRO AI support endpoint. This built-in help route works without an external AI key. */
+app.post('/api/support/start', A(async (req, res) => ok(res, { sid: String((req.body || {}).sid || uid('support')) })));
+app.post('/api/support/chat', A(async (req, res) => {
+  const b = req.body || {};
+  const message = String(b.message || '').trim();
+  if (!message) return fail(res, 'Please type a message.');
+  if (message.length > 4000) return fail(res, 'Message is too long (maximum 4,000 characters).');
+  const lower = message.toLowerCase();
+  let reply;
+  if (/(command|commands|menu|features).*(bot)|(bot).*(command|commands|menu|features)/i.test(message) || /what commands/.test(lower)) {
+    const cats = [
+      ['General', '.menu, .ping, .help, .owner, .status, .runtime, .uptime'],
+      ['Downloads', '.ytmp4, .ytmp3, .tiktok, .ig, .fb, .play, .song, .instagram'],
+      ['AI', '.ai, .gpt, .imagine, .remini, .transcribe, .tts'],
+      ['Group', '.kick, .add, .promote, .demote, .mute, .unmute, .tagall, .antilink, .welcome'],
+      ['Owner', '.restart, .shutdown, .broadcast, .setprefix, .autoreact, .anticall'],
+      ['Sticker', '.sticker, .toimage, .photo, .attp, .ttp']
+    ];
+    reply = 'Here are the commands currently listed by SONIC PRO:\n\n' + cats.map(([name, cmds]) => '*' + name + '*\n' + cmds).join('\n\n') + '\n\nUse .menu in WhatsApp to view the bot menu. Your bot deployment may expose additional commands depending on its installed plugins and permissions.';
+  } else if (/(pair|deploy|connect|whatsapp)/i.test(lower)) {
+    reply = 'To connect a WhatsApp bot, open Deploy, choose Pairing Code or QR, enter your WhatsApp number with country code, and follow the instructions shown. Keep the bot service running after pairing. If you see an error, send me the exact message and the page where it appears.';
+  } else if (/(login|google|github|account|sign.?in)/i.test(lower)) {
+    reply = 'You can sign in with Google or GitHub from the Continue with buttons. If sign-in fails, try again and tell me the exact message you see.';
+  } else if (/(coin|premium|payment|pay)/i.test(lower)) {
+    reply = 'You can check your coin balance and Premium options from your account menu. Payment availability depends on the payment providers enabled by the site administrator.';
+  } else {
+    reply = 'I can help with SONIC PRO site features, account sign-in, bot deployment and pairing, and the listed WhatsApp bot commands. Tell me which screen or feature you need help with, and include any error message you see.';
+  }
+  return ok(res, { sid: String(b.sid || uid('support')), pending: false, reply, escalated: false });
+}));
+app.post('/api/support/result', A(async (req, res) => fail(res, 'This support reply has already completed. Please send a new message.', 400)));
+
 /* ───────────────────────────── static hosting ───────────────────────────── */
 const BLOCK = [/^\/site(\/|$)/, /^\/lib(\/|$)/, /^\/node_modules(\/|$)/, /^\/\.env/, /^\/\.git/, /^\/package(-lock)?\.json$/, /^\/bot-sessions(\/|$)/, /^\/data\/.*\.db$/];
 app.use((req, res, next) => {
@@ -2235,37 +2363,6 @@ app.get('*', (req, res, next) => {
   if (/\.(js|css|png|jpg|jpeg|webp|svg|gif|ico|mp4|webm|mp3|m4a|wav|json|woff2?|ttf)$/i.test(req.path)) return next();
   return res.sendFile(path.join(PUBLIC_ROOT, 'index.html'));
 });
-/* SONIC PRO AI support endpoint. This built-in help route works without an external AI key. */
-app.post('/api/support/chat', A(async (req, res) => {
-  const b = req.body || {};
-  const message = String(b.message || '').trim();
-  if (!message) return fail(res, 'Please type a message.');
-  if (message.length > 4000) return fail(res, 'Message is too long (maximum 4,000 characters).');
-  const lower = message.toLowerCase();
-  let reply;
-  if (/(command|commands|menu|features).*(bot)|(bot).*(command|commands|menu|features)/i.test(message) || /what commands/.test(lower)) {
-    const cats = [
-      ['General', '.menu, .ping, .help, .owner, .status, .runtime, .uptime'],
-      ['Downloads', '.ytmp4, .ytmp3, .tiktok, .ig, .fb, .play, .song, .instagram'],
-      ['AI', '.ai, .gpt, .imagine, .remini, .transcribe, .tts'],
-      ['Group', '.kick, .add, .promote, .demote, .mute, .unmute, .tagall, .antilink, .welcome'],
-      ['Owner', '.restart, .shutdown, .broadcast, .setprefix, .autoreact, .anticall'],
-      ['Sticker', '.sticker, .toimage, .photo, .attp, .ttp']
-    ];
-    reply = 'Here are the commands currently listed by SONIC PRO:\\n\\n' + cats.map(([name, cmds]) => '*' + name + '*\\n' + cmds).join('\\n\\n') + '\\n\\nUse .menu in WhatsApp to view the bot menu. Your bot deployment may expose additional commands depending on its installed plugins and permissions.';
-  } else if (/(pair|deploy|connect|whatsapp)/i.test(lower)) {
-    reply = 'To connect a WhatsApp bot, open Deploy, choose Pairing Code or QR, enter your WhatsApp number with country code, and follow the instructions shown. Keep the bot service running after pairing. If you see an error, send me the exact message and the page where it appears.';
-  } else if (/(login|google|github|account|sign.?in)/i.test(lower)) {
-    reply = 'You can sign in with Google or GitHub from the Continue with buttons. These providers must first be configured in the private server config.js with their OAuth Client ID and Client Secret, and their callback URL must be registered with the provider.';
-  } else if (/(coin|premium|payment|pay)/i.test(lower)) {
-    reply = 'You can check your coin balance and Premium options from your account menu. Payment availability depends on the payment providers enabled by the site administrator.';
-  } else {
-    reply = 'I can help with SONIC PRO site features, account sign-in, bot deployment and pairing, and the listed WhatsApp bot commands. Tell me which screen or feature you need help with, and include any error message you see.';
-  }
-  return ok(res, { sid: String(b.sid || uid('support')), pending: false, reply, escalated: false });
-}));
-app.post('/api/support/result', A(async (req, res) => fail(res, 'This support reply has already completed. Please send a new message.', 400)));
-
 app.use((req, res) => fail(res, 'Not found', 404));
 
 /* error handler */
