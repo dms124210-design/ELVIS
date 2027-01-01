@@ -18,7 +18,7 @@ module.exports = {
     },
     github: {
       clientId: 'Ov23livksUKbqfkMID68',
-      clientSecret: ''
+      clientSecret: '5ff507f7692da6479482755b05baaa713b2f935c'
     }
   }
 };
