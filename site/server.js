@@ -13,7 +13,8 @@ const HerokuAPI = require('../lib/herokuapi');
 const ROOT = path.join(__dirname, '..');
 const PUBLIC_ROOT = path.join(ROOT, 'public');
 const PORT = Number(process.env.PORT || 3000);
-const SITE_URL = (process.env.SITE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+// Prefer the configured public origin so deployed OAuth never falls back to localhost.
+const SITE_URL = String(config.siteUrl || process.env.SITE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || (config.oauth && config.oauth.google && config.oauth.google.clientId) || '';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || (config.oauth && config.oauth.google && config.oauth.google.clientSecret) || '';
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || (config.oauth && config.oauth.github && config.oauth.github.clientId) || '';
@@ -458,6 +459,8 @@ app.post(['/api/login', '/api/auth/login', '/api/signin'], A(async (req, res) =>
     return fail(res, 'Wrong username or password', 401);
   }
   if (u.banned) return fail(res, 'This account has been suspended. Contact support.', 403);
+  await ensureAdminRights();
+  u = await q1('SELECT * FROM users WHERE id=?', [u.id]);
   await run('UPDATE users SET lastSeen=?, deviceId=COALESCE(?, deviceId) WHERE id=?', [nowIso(), b.deviceId || null, u.id]);
   const token = await makeSession(u.id, req, b.deviceId);
   return ok(res, { token, user: await selfUser(u) });
@@ -480,7 +483,8 @@ app.get('/api/auth/:provider/start', A(async (req, res) => {
   const returnTo = String(req.query.returnTo || 'app').slice(0, 80);
   const state = crypto.randomBytes(24).toString('hex');
   res.setHeader('Set-Cookie', `sonic_oauth_state=${state}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600${IS_PROD ? '; Secure' : ''}`);
-  const redirect = `${SITE_URL}/api/auth/${provider}/callback?returnTo=${encodeURIComponent(returnTo)}`;
+  // OAuth providers require a stable registered callback URL; do not append app query parameters.
+  const redirect = `${SITE_URL}/api/auth/${provider}/callback`;
   let url;
   if (provider === 'google') {
     if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return fail(res, 'Google sign-in is not configured. Add oauth.google.clientId and clientSecret in config.js.', 501);
@@ -506,7 +510,7 @@ app.get('/api/auth/:provider/callback', A(async (req, res) => {
   res.setHeader('Set-Cookie', `sonic_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${IS_PROD ? '; Secure' : ''}`);
   if (!code) return fail(res, `${provider} did not return an authorization code.`);
   if (!state || !expectedState || String(state) !== String(expectedState)) return fail(res, 'Sign-in verification failed. Please try again.');
-  const redirect = `${SITE_URL}/api/auth/${provider}/callback?returnTo=${encodeURIComponent(returnTo || 'app')}`;
+  const redirect = `${SITE_URL}/api/auth/${provider}/callback`;
   let info;
   if (provider === 'google') {
     const tok = await fetch('https://oauth2.googleapis.com/token', {
@@ -556,10 +560,11 @@ app.get('/api/auth/:provider/callback', A(async (req, res) => {
     u = await q1('SELECT * FROM users WHERE id=?', [id]);
   }
   await ensureAdminRights();
+  u = await q1('SELECT * FROM users WHERE id=?', [u.id]);
   const authCode = crypto.randomBytes(16).toString('hex');
   await run('INSERT INTO auth_codes (code,provider,providerId,email,profile,createdAt,expiresAt) VALUES (?,?,?,?,?,?,?)', [
     authCode, provider, info._providerId, info.email || null, JSON.stringify(info), nowIso(), new Date(Date.now() + 10 * 60 * 1000).toISOString()]);
-  return res.redirect(`${SITE_URL}/app.html?code=${authCode}`);
+  return res.redirect(`${SITE_URL}/app.html?code=${encodeURIComponent(authCode)}`);
 }));
 app.post('/api/auth/exchange', A(async (req, res) => {
   const code = String((req.body || {}).code || '');
