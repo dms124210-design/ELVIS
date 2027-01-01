@@ -75,8 +75,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Sonic Pro">
-<link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet" media="print" onload="this.media='all'">
-<noscript><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet"></noscript>
+<link href="/vendor/fontawesome/css/all.min.css" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Poppins:wght@500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Poppins:wght@500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"></noscript>
 <style>
@@ -3342,7 +3341,7 @@ body.adm-app .toasts{left:12px;right:12px;bottom:calc(76px + var(--aa-sab));alig
 <div class="page" id="page-profile">
   <div class="wrap">
     <div class="card">
-      <div class="cov" id="profCover"><div class="cov-btn"><button type="button" onclick="document.getElementById('coverFile').click()"><i class="fas fa-camera"></i> Cover</button><button type="button" id="profCoverRm" style="display:none" onclick="A.removeCover()" title="Remove cover"><i class="fas fa-trash"></i></button></div><input type="file" id="coverFile" accept="image/*" style="display:none" onchange="A.uploadCover(this)"></div>
+      <div class="cov" id="profCover"><div class="cov-btn"><button type="button" onclick="document.getElementById('coverFile').click()"><i class="fas fa-camera"></i> Cover</button><button type="button" onclick="A.openEditProfile()"><i class="fas fa-pencil-alt"></i> Edit Profile</button><button type="button" id="profCoverRm" style="display:none" onclick="A.removeCover()" title="Remove cover"><i class="fas fa-trash"></i></button></div><input type="file" id="coverFile" accept="image/*" style="display:none" onchange="A.uploadCover(this)"></div>
       <div class="prof-head ov">
         <div class="av-wrap"><div class="av" id="profAv"><i class="fas fa-user"></i></div><button class="av-cam" onclick="document.getElementById('photoFile').click()"><i class="fas fa-camera"></i></button><input type="file" id="photoFile" accept="image/*" style="display:none" onchange="A.uploadPhoto(this)"></div>
         <div class="prof-info"><div class="u-nm"><span id="profName">–</span><button class="u-edit" onclick="A.openEditProfile()" title="Edit name &amp; username"><i class="fas fa-pencil-alt"></i></button></div><div class="u-handle" id="profHandle"></div></div>
@@ -5004,6 +5003,10 @@ body.adm-app .toasts{left:12px;right:12px;bottom:calc(76px + var(--aa-sab));alig
   <button class="mc-close" onclick="A.closeM('editProfile')"><i class="fas fa-times"></i></button>
   <div class="mt"><i class="fas fa-pencil-alt" style="color:var(--p)"></i> Edit Profile</div>
   <div class="ms">Your <b>name</b> is what people see, change it any time. Your <b>username</b> is your @handle and profile link: it can be changed once every 30 days.</div>
+  <div class="fg">
+    <label class="fl">Profile Picture</label>
+    <button type="button" class="btn bs bfw" onclick="document.getElementById('photoFile').click()"><i class="fas fa-camera"></i> Change picture</button>
+  </div>
   <div style="display:flex;gap:.6rem">
     <div class="fg" style="flex:1"><label class="fl">First Name</label><input type="text" id="editFirst" class="fi"></div>
     <div class="fg" style="flex:1"><label class="fl">Last Name</label><input type="text" id="editLast" class="fi"></div>
@@ -5014,6 +5017,7 @@ body.adm-app .toasts{left:12px;right:12px;bottom:calc(76px + var(--aa-sab));alig
     <div class="uname-status" id="editUnameStatus"></div>
     <div id="editUnameLock" style="font-size:.74rem;color:var(--t2);margin-top:.3rem"></div>
   </div>
+  <div class="fg"><label class="fl">Bio</label><textarea id="editBio" class="fi" rows="3" maxlength="300" placeholder="Tell the community about yourself..."></textarea></div>
   <button class="btn bp bfw" id="editProfileBtn" onclick="A.saveEditProfile()"><i class="fas fa-save"></i> Save Changes</button>
 </div></div>
 
@@ -12079,6 +12083,7 @@ const A = {
     document.getElementById('editFirst').value = this.user.firstName || '';
     document.getElementById('editLast').value = this.user.lastName || '';
     document.getElementById('editUsername').value = this.user.username || '';
+    document.getElementById('editBio').value = this.user.bio || '';
     document.getElementById('editUnameStatus').textContent = '';
     document.getElementById('editUnameStatus').className = 'uname-status';
     this._editUsernameValid = true; // starts valid — it's their current username
@@ -12309,6 +12314,9 @@ const A = {
       const res = await fetch('/api/profile/edit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': this.token }, body: JSON.stringify({ firstName, lastName, username }) });
       const data = await res.json();
       if (data.success) {
+        const bio = document.getElementById('editBio').value;
+        const saved = await (await fetch('/api/profile/update', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': this.token }, body: JSON.stringify({ bio }) })).json();
+        if (!saved.success) { this.toast(saved.error || 'Your bio was not saved', 'er'); return; }
         this.toast('Profile updated!', 'ok');
         this.closeM('editProfile');
         await this._refreshUser();
@@ -12334,6 +12342,7 @@ const A = {
         this._updateMenu(); this.toast('Photo updated!', 'ok');
       } else this.toast(data.error || 'Upload failed', 'er');
     } catch { this.toast('Upload failed', 'er'); }
+    finally { input.value = ''; }   // picking the same file again must upload again
   },
 
   //==========================================
@@ -15388,9 +15397,9 @@ const A = {
   //==========================================
   async _jfetch(url, opts = {}) {
     let res;
-    try { res = await fetch(url, { ...opts, headers: { 'x-auth-token': this.token, ...(opts.headers || {}) } }); }
+    let text;
+    try { res = await fetch(url, { signal: AbortSignal.timeout(45000), ...opts, headers: { 'x-auth-token': this.token, ...(opts.headers || {}) } }); text = await res.text(); }
     catch (_) { throw new Error('No connection to the site — check your network and try again.'); }
-    const text = await res.text();
     let d = null; try { d = JSON.parse(text); } catch (_) {}
     if (!d) throw new Error(res.status === 404 ? 'This part is not on the site yet — redeploy the site once to get it.' : `The site sent an error page instead of data (HTTP ${res.status}). It may be restarting or the database may be slow — wait a moment and press Refresh again.`);
     if (d.success === false) throw new Error(d.error || `Failed (HTTP ${res.status})`);
@@ -15644,6 +15653,8 @@ const A = {
       ${row('App name', this._esc(s.appName))}
       ${row('Status', `<span style="color:${statusColor}">${this._esc(statusText)}</span>`)}
       ${row('Sessions', this._esc(sessions))}
+      ${s.premiumBots != null ? row('Premium bots', this._esc(String(s.premiumBots))) : ''}
+      ${s.slots != null ? row('Free slots', this._esc(String(s.slots))) : ''}
       ${row('Dyno size', this._esc(s.dynoSize || '—'))}
       ${row('Admin-only', s.adminOnly ? '✅ Yes — excluded from public pairing' : 'No — in public rotation')}
       ${row('Premium server', s.premiumOnly ? '👑 Yes — only premium numbers pair here' : 'No')}
@@ -19048,14 +19059,20 @@ const A = {
     const dashP = this._jfetch('/api/admin/dashboard' + (force ? '?refresh=1' : '')).catch(e => ({ __err: e.message }));
     const monP = this._jfetch('/api/admin/monitoring').catch(() => null);
     const dbP = this._jfetch('/api/admin/db/all').catch(() => null);
-    const dash = await dashP;
-    if (dash.__err) { await done(); if (!this._stData) body.innerHTML = `<div class="empty"><i class="fas fa-triangle-exclamation"></i><p>${this._esc(dash.__err)}</p></div>`; if (up) up.textContent = 'Could not load'; return; }
-    this._stData = { dash, mon: force && this._stData ? null : (this._stData && this._stData.mon) || null, dbs: force && this._stData ? null : (this._stData && this._stData.dbs) || null };
-    this._stPaint();
-    const [mon, dbs] = await Promise.all([monP, dbP]);
-    this._stData.mon = mon; this._stData.dbs = dbs;
-    this._stPaint();
-    if (up) up.textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    try {
+      const dash = await dashP;
+      if (dash.__err) { await done(); if (!this._stData) body.innerHTML = `<div class="empty"><i class="fas fa-triangle-exclamation"></i><p>${this._esc(dash.__err)}</p></div>`; if (up) up.textContent = 'Could not load'; return; }
+      this._stData = { dash, mon: force && this._stData ? null : (this._stData && this._stData.mon) || null, dbs: force && this._stData ? null : (this._stData && this._stData.dbs) || null };
+      this._stPaint();
+      const [mon, dbs] = await Promise.all([monP, dbP]);
+      this._stData.mon = mon; this._stData.dbs = dbs;
+      this._stPaint();
+      if (up) up.textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch (e) {   // never leave the page spinning: say what went wrong
+      const why = `<div class="empty"><i class="fas fa-triangle-exclamation"></i><p>${this._esc(e.message || 'Could not load')}</p></div>`;
+      this._stData = null; body.innerHTML = why;
+      if (up) up.textContent = 'Could not load';
+    }
     await done();
   },
   //==========================================
